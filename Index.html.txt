@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Asistente con avatar</title>
+<link href="https://fonts.googleapis.com/css2?family=Jost:wght@200;300;400&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#0f2a2e;--panel:#f4f7f6;--ink:#10201f;--accent:#ffb53d}
+*{box-sizing:border-box}
+body{margin:0;background:#000;color:#fff;font:16px/1.45 "Trebuchet MS",sans-serif;display:flex;justify-content:center;height:100vh}
+#stage{position:relative;height:100vh;width:min(100vw,56.25vh);background:var(--bg);overflow:hidden}
+video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:0}
+video.on{opacity:1}
+#bottom{position:absolute;left:0;right:0;bottom:0;padding:4vh 5% 3vh;background:linear-gradient(transparent,#000d 35%);text-align:center}
+#caption{font-size:2.4vh;max-height:28vh;overflow:auto;margin-bottom:2vh}
+button{font:inherit;border:0;border-radius:40px;padding:14px 28px;background:var(--accent);color:var(--ink);font-weight:bold;cursor:pointer}
+input,select{font:inherit;width:100%;padding:10px;border-radius:8px;border:1px solid #9ab}
+#typed{margin-top:12px}
+#setup[hidden]{display:none!important}
+#setup{position:absolute;inset:0;z-index:2;background:var(--panel);color:var(--ink);padding:24px;overflow:auto}
+label{display:block;margin:14px 0 4px;font-weight:bold}
+#gear{position:absolute;top:10px;right:10px;padding:8px 14px;opacity:.6}
+#setup{background:radial-gradient(circle at 50% 30%,#fff,#eaf6fd 75%);color:#475569;font-family:Jost,"Segoe UI",sans-serif;font-weight:300;align-items:center;padding:8%}
+#setup::before{content:"";position:absolute;inset:0;pointer-events:none;background-image:linear-gradient(#0ea5e912 1px,transparent 1px),linear-gradient(90deg,#0ea5e912 1px,transparent 1px);background-size:44px 44px}
+#setup>*{position:relative;width:100%}
+#title{color:#0ea5e9;font-weight:200;font-size:5vh;letter-spacing:.18em;text-transform:uppercase;margin:0 0 2vh}
+#lead{font-size:2.3vh;margin:0 0 6vh}
+#start{background:#fff;color:#0284c7;border:1px solid #38bdf8;font-weight:400;letter-spacing:.08em}
+#start:hover,#start:focus-visible{background:#38bdf8;color:#fff}
+#subs{font-size:2.4vh;max-height:24vh;overflow:auto;margin-bottom:2vh}
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="idle" loop muted playsinline class="on"></video>
+  <video id="talk" loop muted playsinline></video>
+  <video id="hello" muted playsinline></video>
+  <div id="bottom">
+    <div id="subs" aria-live="polite" hidden></div>
+    <div id="caption" role="status">Toque “Conversar” y hable con naturalidad.</div>
+    <button id="mic">Conversar</button>
+    <input id="typed" placeholder="O escriba aquí y presione Enter" style="margin-top:12px">
+  </div>
+  <div id="setup" style="display:flex;flex-direction:column;justify-content:center;text-align:center">
+    <h1 id="title">Asistente virtual</h1>
+    <p id="lead">Despierta al asistente para hablar con ella.</p>
+    <p><button id="start">Iniciar asistente</button></p>
+    <p id="err" role="alert"></p>
+  </div>
+</div>
+<script>
+/* ========= CONFIGURACIÓN (solo el administrador edita esto) ========= */
+const CONFIG={
+  negocio:'Tienda Outfit Cruceño',
+  videoReposo:'https://res.cloudinary.com/rma3gndf/video/upload/v1798128824/Quiet.mp4',   // enlace https o ruta junto al HTML
+  videoHablando:'https://res.cloudinary.com/rma3gndf/video/upload/v1798128823/Speak.mp4',
+  videoSaludo:'https://res.cloudinary.com/rma3gndf/video/upload/v1798128824/Hello.mp4',                    // opcional
+  pdf:'https://res.cloudinary.com/rma3gndf/image/upload/v1798129840/TIENDA_OUTFIT_CRUCE%C3%91O.pdf',                            // opcional, ej. 'docs/info.pdf'
+  voz:'Leda',                       // Aoede, Kore, Leda (femeninas) / Puck, Charon, Orus
+  modelo:'gemini-3.8-live',
+  buscarEnGoogle:false,
+  permitirInterrumpir:false,
+  mimoavat:'AQ.Ab8RN6K30zlLzHed7Dcow6pS2-XBuAlz1_i74DDW8FYTs288Ew'                        
+};
+/* ==================================================================== */
+const $=id=>document.getElementById(id);
+let pdfFile=null, info='', ws=null, ready=false, mic=null, inCtx=null, outCtx=null, nextAt=0, playing=new Set(), said='', newTurn=true;
+const apiKey=()=>CONFIG.mimoavat.trim();
+$('title').textContent=CONFIG.negocio;
+let subs=false, heard='';
+function command(text){
+  const t=text.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'');
+  if(/(desactiv|quita|apaga|oculta).{0,20}sub ?titulo|sin sub ?titulo/.test(t)) subs=false;
+  else if(/(activ|pon|muestra|enciende).{0,20}sub ?titulo/.test(t)) subs=true;
+  $('subs').hidden=!subs;
+}
+function show(id){
+  if($(id).classList.contains('on')&&!$(id).paused) return;
+  for(const v of document.querySelectorAll('video')){
+    const on=v.id===id;
+    v.classList.toggle('on',on);
+    if(on){v.currentTime=0;v.play().catch(()=>{})}else v.pause();
+  }
+}
+for(const [id,url] of [['idle',CONFIG.videoReposo],['talk',CONFIG.videoHablando],['hello',CONFIG.videoSaludo]]){
+  if(!url) continue;
+  $(id).onerror=()=>{$('setup').hidden=false;$('err').textContent='No se pudo cargar el video: '+url};
+  $(id).src=url;
+}
+const b64=buf=>{let s='';const u=new Uint8Array(buf);for(let i=0;i<u.length;i+=32768)s+=String.fromCharCode(...u.subarray(i,i+32768));return btoa(s)};
+
+async function readPdf(){
+  const data=b64(await pdfFile.arrayBuffer());
+  let res,json;
+  for(const m of ['gemini-3.8-flash','gemini-3.5-flash-lite','gemini-3.1-flash-lite']){
+    res=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`,{
+      method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':apiKey()},
+      body:JSON.stringify({contents:[{parts:[{inlineData:{mimeType:'application/pdf',data}},{text:'Transcribe toda la información de este documento en texto plano, sin omitir precios, horarios ni condiciones.'}]}]})});
+    json=await res.json();
+    if(res.ok) return json.candidates[0].content.parts.map(p=>p.text||'').join('');
+  }
+  throw new Error(json.error.message);
+}
+$('start').onclick=async()=>{
+  if(!apiKey()){$('err').textContent='El asistente aún no está configurado (falta claveApi en el código).';return}
+  if(CONFIG.pdf&&!info){
+    $('start').disabled=true;$('err').textContent='Despertando al Avatar, espere un momento por favor...';
+    try{
+      const r=await fetch(CONFIG.pdf);
+      if(!r.ok) throw new Error('error '+r.status);
+      pdfFile=await r.blob();
+      if(pdfFile.size>15e6) throw new Error('supera 15 MB');
+      info=await readPdf();
+    }catch(e){$('err').textContent='No se pudo leer el PDF: '+e.message;$('start').disabled=false;return}
+    $('start').disabled=false;
+  }
+  $('err').textContent='';$('setup').hidden=true;
+  if(CONFIG.videoSaludo){show('hello');$('hello').onended=()=>show('idle')}else show('idle');
+};
+
+function connect(){
+  return new Promise((ok,fail)=>{
+    const sock=new WebSocket('wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key='+encodeURIComponent(apiKey()));
+    ws=sock;
+    const setup={
+      model:'models/'+CONFIG.modelo,
+      generationConfig:{responseModalities:['AUDIO'],speechConfig:{voiceConfig:{prebuiltVoiceConfig:{voiceName:CONFIG.voz}}}},
+      systemInstruction:{parts:[{text:`Eres el asistente virtual de ${CONFIG.negocio}. La pantalla puede activar o desactivar subtítulos: si el cliente lo pide, confírmalo brevemente. Conversa de forma natural, cálida y breve, en el idioma del cliente (por defecto español). Puedes hablar de cualquier tema con tu conocimiento general. Sobre precios, horarios y servicios del negocio no inventes: usa la información siguiente y, si no está, di que consulten al personal.\n\n${info}`}]},
+      inputAudioTranscription:{},
+      outputAudioTranscription:{}
+    };
+    if(CONFIG.buscarEnGoogle) setup.tools=[{googleSearch:{}}];
+    sock.onopen=()=>sock.send(JSON.stringify({setup}));
+    sock.onmessage=async e=>{
+      const m=JSON.parse(typeof e.data==='string'?e.data:await e.data.text());
+      if(sock!==ws) return;
+      if(m.setupComplete){ready=true;ok()}
+      const c=m.serverContent; if(!c) return;
+      if(c.interrupted) flush();
+      for(const p of c.modelTurn?.parts||[]) if(p.inlineData) play(p.inlineData.data);
+      if(c.outputTranscription?.text){
+        if(newTurn){said='';newTurn=false}
+        said+=c.outputTranscription.text;$('subs').textContent=said;
+        $('subs').scrollTop=$('subs').scrollHeight;
+        $('caption').textContent='';
+      }
+      if(c.inputTranscription?.text){heard+=c.inputTranscription.text;command(heard)}
+      if(c.turnComplete){newTurn=true;heard=''}
+    };
+    sock.onclose=e=>{
+      if(sock!==ws) return;
+      const was=ready; stop();
+      const why=e.reason||'conexión cerrada';
+      $('caption').textContent=was?'Conversación finalizada. Toque “Conversar”. ('+why+')':'No se pudo conectar: '+why;
+      fail(new Error(why));
+    };
+  });
+}
+function play(data){
+  const bin=atob(data), pcm=new Int16Array(bin.length/2);
+  for(let i=0;i<pcm.length;i++) pcm[i]=bin.charCodeAt(2*i)|bin.charCodeAt(2*i+1)<<8;
+  const buf=outCtx.createBuffer(1,pcm.length,24000), ch=buf.getChannelData(0);
+  for(let i=0;i<pcm.length;i++) ch[i]=pcm[i]/32768;
+  const src=outCtx.createBufferSource(); src.buffer=buf; src.connect(outCtx.destination);
+  nextAt=Math.max(nextAt,outCtx.currentTime+.05); src.start(nextAt); nextAt+=buf.duration;
+  playing.add(src); show('talk');
+  src.onended=()=>{playing.delete(src);if(!playing.size) setTimeout(()=>{if(!playing.size)show('idle')},300)};
+}
+function flush(){playing.forEach(s=>{s.onended=null;s.stop()});playing.clear();nextAt=0;show('idle')}
+
+async function begin(withMic){
+  if(!outCtx) outCtx=new AudioContext();
+  await outCtx.resume();
+  if(!ready){$('caption').textContent='Conectando...';await connect()}
+  if(withMic&&!mic){
+    mic=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true}});
+    inCtx=new AudioContext({sampleRate:16000});
+    const node=inCtx.createScriptProcessor(2048,1,1);
+    node.onaudioprocess=e=>{
+      if(!ready||(playing.size&&!CONFIG.permitirInterrumpir)) return;
+      const f=e.inputBuffer.getChannelData(0), pcm=new Int16Array(f.length);
+      for(let i=0;i<f.length;i++) pcm[i]=Math.max(-1,Math.min(1,f[i]))*32767;
+      ws.send(JSON.stringify({realtimeInput:{audio:{data:b64(pcm.buffer),mimeType:'audio/pcm;rate=16000'}}}));
+    };
+    inCtx.createMediaStreamSource(mic).connect(node); node.connect(inCtx.destination);
+    $('mic').textContent='Terminar';$('caption').textContent='Le escucho...';
+  }
+}
+function stop(){
+  ready=false; const old=ws; ws=null; old&&old.close();
+  mic&&mic.getTracks().forEach(t=>t.stop()); inCtx&&inCtx.close(); mic=inCtx=null;
+  flush(); newTurn=true; heard=''; $('subs').textContent=''; $('mic').textContent='Conversar';
+}
+const fail=e=>{if(!$('caption').textContent.startsWith('No se pudo'))$('caption').textContent='Error: '+e.message};
+$('mic').onclick=()=>{if(mic){stop();$('caption').textContent='Toque “Conversar” para hablar.'}else begin(true).catch(fail)};
+$('typed').onkeydown=async e=>{
+  const q=e.target.value.trim(); if(e.key!=='Enter'||!q) return;
+  e.target.value='';command(q);
+  try{await begin(false);flush();ws.send(JSON.stringify({realtimeInput:{text:q}}))}catch(err){fail(err)}
+};
+</script>
+</body>
+</html>
